@@ -1,5 +1,5 @@
 use async_recursion::async_recursion;
-use async_smtp::commands::{MailCommand, RcptCommand};
+use async_smtp::commands::{MailCommand, RcptCommand, StarttlsCommand};
 use async_smtp::extension::ClientId;
 use async_smtp::{SmtpClient, SmtpTransport};
 use fast_socks5::client::Config;
@@ -9,11 +9,22 @@ use fast_socks5::{client::Socks5Stream, AuthenticationMethod, Result, Socks5Comm
 use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::{distributions::Alphanumeric, Rng, SeedableRng};
+use std::convert::TryFrom;
 use std::iter;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufStream};
 use tokio::net::{lookup_host, TcpStream};
+use tokio_rustls::rustls::client::danger::{
+	HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::crypto::{
+	ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio_rustls::TlsConnector;
 
 use super::parser;
 use super::verif_method::VerifMethodSmtp;
@@ -136,6 +147,77 @@ async fn connect_to_socks5_proxy(
 	Ok(socks_stream)
 }
 
+/// Certificate verifier that accepts any certificate. MX servers commonly
+/// present self-signed or mismatching certificates, and we only want the
+/// connection encrypted, as before #1520.
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCert {
+	fn verify_server_cert(
+		&self,
+		_end_entity: &CertificateDer<'_>,
+		_intermediates: &[CertificateDer<'_>],
+		_server_name: &ServerName<'_>,
+		_ocsp_response: &[u8],
+		_now: UnixTime,
+	) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+		Ok(ServerCertVerified::assertion())
+	}
+
+	fn verify_tls12_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &DigitallySignedStruct,
+	) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+		verify_tls12_signature(
+			message,
+			cert,
+			dss,
+			&self.0.signature_verification_algorithms,
+		)
+	}
+
+	fn verify_tls13_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &DigitallySignedStruct,
+	) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+		verify_tls13_signature(
+			message,
+			cert,
+			dss,
+			&self.0.signature_verification_algorithms,
+		)
+	}
+
+	fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+		self.0.signature_verification_algorithms.supported_schemes()
+	}
+}
+
+/// Upgrade a plain stream to TLS, using `host` as SNI.
+async fn upgrade_to_tls(
+	stream: BufStream<Box<dyn AsyncReadWrite>>,
+	host: &str,
+) -> Result<BufStream<Box<dyn AsyncReadWrite>>, SmtpError> {
+	let provider = Arc::new(ring::default_provider());
+	let config = ClientConfig::builder_with_provider(provider.clone())
+		.with_safe_default_protocol_versions()
+		.map_err(|e| SmtpError::IOError(std::io::Error::other(e)))?
+		.dangerous()
+		.with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+		.with_no_client_auth();
+	let server_name = ServerName::try_from(host.to_string())
+		.map_err(|e| SmtpError::IOError(std::io::Error::other(e)))?;
+	let tls = TlsConnector::from(Arc::new(config))
+		.connect(server_name, stream.into_inner())
+		.await?;
+	Ok(BufStream::new(Box::new(tls) as Box<dyn AsyncReadWrite>))
+}
+
 /// Connect to an SMTP host and return the configured client transport.
 async fn connect_to_smtp_host(
 	to_email: &EmailAddress,
@@ -145,11 +227,13 @@ async fn connect_to_smtp_host(
 	// hostname verification fails if it ends with '.', for example, using
 	// SOCKS5 proxies we can `io: incomplete` error.
 	let clean_host = mx_host.trim_end_matches('.').to_string();
-	let smtp_client = SmtpClient::new()
-		.hello_name(ClientId::Domain(verif_method.config.hello_name.to_string()))
-		// Sometimes, using socks5 proxy, we get an `io: incomplete` error
-		// when using pipelining and sending two consecutive RCPT TO commands.
-		.pipelining(false);
+	let new_client = || {
+		SmtpClient::new()
+			.hello_name(ClientId::Domain(verif_method.config.hello_name.to_string()))
+			// Sometimes, using socks5 proxy, we get an `io: incomplete` error
+			// when using pipelining and sending two consecutive RCPT TO commands.
+			.pipelining(false)
+	};
 
 	let stream: BufStream<Box<dyn AsyncReadWrite>> = match &verif_method.proxy {
 		Some(proxy) => {
@@ -166,7 +250,28 @@ async fn connect_to_smtp_host(
 		}
 	};
 
-	let mut smtp_transport = SmtpTransport::new(smtp_client, stream).await?;
+	let mut smtp_transport = SmtpTransport::new(new_client(), stream).await?;
+
+	// Opportunistic STARTTLS: upgrade the connection if the server accepts
+	// it, otherwise keep using the same plain session.
+	let mut smtp_transport = match smtp_transport.get_mut().command(StarttlsCommand).await {
+		Ok(_) => {
+			let stream = smtp_transport.into_inner().into_inner();
+			let stream = upgrade_to_tls(stream, &clean_host).await?;
+			// After the handshake there's no greeting, only a new EHLO.
+			SmtpTransport::new(new_client().without_greeting(), stream).await?
+		}
+		Err(async_smtp::error::Error::Transient(_) | async_smtp::error::Error::Permanent(_)) => {
+			tracing::debug!(
+				target: LOG_TARGET,
+				email=to_email.to_string(),
+				mx_host=clean_host,
+				"STARTTLS refused by the server, continuing without TLS"
+			);
+			smtp_transport
+		}
+		Err(err) => return Err(SmtpError::AsyncSmtpError(err)),
+	};
 
 	// Set "MAIL FROM"
 	let from_email = EmailAddress::from_str(&verif_method.config.from_email).unwrap_or_else(|_| {
@@ -593,6 +698,9 @@ mod tests {
 			mail_reply: &'static str,
 			rcpt_replies: Vec<&'static str>,
 			hang_after_421: bool,
+			/// If set, EHLO advertises STARTTLS and the command gets this
+			/// reply. After a 220 the connection is closed (no real TLS).
+			starttls_reply: Option<&'static str>,
 		},
 	}
 
@@ -601,6 +709,7 @@ mod tests {
 			mail_reply: "250 OK",
 			rcpt_replies,
 			hang_after_421: false,
+			starttls_reply: None,
 		}
 	}
 
@@ -618,7 +727,7 @@ mod tests {
 			let mut all_received = vec![];
 			for session in sessions {
 				let (socket, _) = listener.accept().await.unwrap();
-				let (mail_reply, rcpt_replies, hang_after_421) = match session {
+				let (mail_reply, rcpt_replies, hang_after_421, starttls_reply) = match session {
 					MockSession::CloseBeforeGreeting => {
 						drop(socket);
 						all_received.push(vec![]);
@@ -628,7 +737,8 @@ mod tests {
 						mail_reply,
 						rcpt_replies,
 						hang_after_421,
-					} => (mail_reply, rcpt_replies, hang_after_421),
+						starttls_reply,
+					} => (mail_reply, rcpt_replies, hang_after_421, starttls_reply),
 				};
 				let mut socket = tokio::io::BufStream::new(socket);
 				let mut replies = rcpt_replies.into_iter();
@@ -650,7 +760,23 @@ mod tests {
 						continue;
 					}
 					let reply = if cmd.starts_with("EHLO") {
-						"250 OK"
+						if starttls_reply.is_some() {
+							"250-mock\r\n250 STARTTLS"
+						} else {
+							"250 OK"
+						}
+					} else if cmd.starts_with("STARTTLS") && starttls_reply.is_some() {
+						let reply = starttls_reply.unwrap();
+						socket
+							.write_all(format!("{reply}\r\n").as_bytes())
+							.await
+							.unwrap();
+						socket.flush().await.unwrap();
+						if reply.starts_with("220") {
+							// No real TLS in the mock: close instead.
+							break;
+						}
+						continue;
 					} else if cmd.starts_with("MAIL") {
 						mail_reply
 					} else if cmd.starts_with("RCPT") {
@@ -749,6 +875,7 @@ mod tests {
 			mail_reply: "250 OK",
 			rcpt_replies: vec![REPLIES_421[0]],
 			hang_after_421: true,
+			starttls_reply: None,
 		}])
 		.await;
 		let to_email = EmailAddress::from_str("real@example.org").unwrap();
@@ -832,6 +959,7 @@ mod tests {
 				mail_reply: "550 5.7.1 Client host [127.0.0.1] blacklisted",
 				rcpt_replies: vec![],
 				hang_after_421: false,
+				starttls_reply: None,
 			},
 		])
 		.await;
@@ -954,5 +1082,66 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(server.await.unwrap(), ("mx.example.org".into(), 25));
+	}
+
+	#[tokio::test]
+	async fn starttls_is_sent_before_mail_from() {
+		// The server requires STARTTLS. The mock can't do TLS, so the
+		// handshake fails, but STARTTLS must be sent right after EHLO and
+		// MAIL FROM must not go out in plain text.
+		let (port, server) = mock_smtp_server(vec![MockSession::Smtp {
+			mail_reply: "530 5.7.0 Must issue a STARTTLS command first",
+			rcpt_replies: vec![],
+			hang_after_421: false,
+			starttls_reply: Some("220 Ready to start TLS"),
+		}])
+		.await;
+		let to_email = EmailAddress::from_str("real@example.org").unwrap();
+
+		let res = tokio::time::timeout(
+			std::time::Duration::from_secs(10),
+			connect_to_smtp_host(&to_email, "127.0.0.1", &mock_verif_method(port, 1)),
+		)
+		.await
+		.expect("handshake against the closed mock should fail fast");
+
+		assert!(res.is_err());
+		let received = server.await.unwrap().remove(0);
+		assert!(
+			received[0].to_uppercase().starts_with("EHLO"),
+			"{:?}",
+			received
+		);
+		assert_eq!(received[1].to_uppercase(), "STARTTLS", "{:?}", received);
+		assert!(
+			!received
+				.iter()
+				.any(|l| l.to_uppercase().starts_with("MAIL")),
+			"{:?}",
+			received
+		);
+	}
+
+	#[tokio::test]
+	async fn starttls_refused_keeps_plain_session() {
+		let (port, server) = mock_smtp_server(vec![MockSession::Smtp {
+			mail_reply: "250 OK",
+			rcpt_replies: vec!["250 OK"],
+			hang_after_421: false,
+			starttls_reply: Some("502 5.5.1 STARTTLS not available"),
+		}])
+		.await;
+		let to_email = EmailAddress::from_str("real@example.org").unwrap();
+
+		let res = connect_to_smtp_host(&to_email, "127.0.0.1", &mock_verif_method(port, 1)).await;
+		assert!(res.is_ok(), "plain session expected");
+		drop(res);
+		let received = server.await.unwrap().remove(0);
+		assert_eq!(received[1].to_uppercase(), "STARTTLS", "{:?}", received);
+		assert!(
+			received[2].to_uppercase().starts_with("MAIL"),
+			"{:?}",
+			received
+		);
 	}
 }

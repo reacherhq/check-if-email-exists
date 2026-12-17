@@ -604,6 +604,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.8",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
