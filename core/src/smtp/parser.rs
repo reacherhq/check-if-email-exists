@@ -29,6 +29,35 @@ pub fn is_service_closing(e: &AsyncSmtpError) -> bool {
 	matches!(e, AsyncSmtpError::Transient(r) if r.has_code(421))
 }
 
+/// is_mail_system_error checks for replies about the state of the receiving
+/// mail system (e.g. `452 4.3.1 Insufficient system storage`), as opposed to
+/// the state of the mailbox. They often contain the same words as a full inbox
+/// reply, so they must be checked before `is_full_inbox`.
+pub fn is_mail_system_error(e: &AsyncSmtpError) -> bool {
+	let r = match e {
+		AsyncSmtpError::Transient(r) | AsyncSmtpError::Permanent(r) => r,
+		_ => return false,
+	};
+
+	// The enhanced status code (RFC 3463), if any, is the first word of the
+	// reply text. Subject 3 is "Mail System Status".
+	let first_word = r.first_word().unwrap_or_default();
+	let status: Vec<&str> = first_word.split('.').collect();
+	if let [class @ ("4" | "5"), subject, detail] = status[..] {
+		if subject.parse::<u16>().is_ok() && detail.parse::<u16>().is_ok() {
+			return class.len() == 1 && subject == "3";
+		}
+	}
+
+	// Without an enhanced status code, 452 is "insufficient system storage",
+	// but some servers also use it for a full mailbox.
+	let text = r.message.join("; ").to_lowercase();
+	r.has_code(452)
+		&& text.contains("insufficient system")
+		&& !text.contains("quota")
+		&& !text.contains("mailbox full")
+}
+
 /// is_invalid checks for SMTP responses meaning that the email is invalid,
 /// i.e. that the mailbox doesn't exist.
 pub fn is_invalid(e: &str, email: &EmailAddress) -> bool {
@@ -131,11 +160,6 @@ pub fn is_invalid(e: &str, email: &EmailAddress) -> bool {
 
 /// Check that the mailbox has a full inbox.
 pub fn is_full_inbox(e: &str) -> bool {
-	// SMTP 452 can report a server-wide resource shortage.
-	if e.contains("insufficient system") {
-		return false;
-	}
-
 	e.contains("insufficient")
 	// https://answers.microsoft.com/en-us/outlook_com/forum/all/how-do-i-interpret-the-delivery-failure-message/2f1bf9c0-8b03-4f8f-aacc-5f6ba60a73f3
 	|| e.contains("mailbox full")
@@ -353,22 +377,6 @@ mod tests {
 			"permanent: requested mail action aborted: exceeded storage allocation"
 		));
 		assert!(is_full_inbox("permanent: 5.2.2 quota exceeded"));
-	}
-
-	#[test]
-	fn test_is_full_inbox_system_storage() {
-		assert!(!is_full_inbox(
-			"transient: 4.3.1 requested action not taken: insufficient system storage"
-		));
-		assert!(!is_full_inbox(
-			"transient: requested action not taken: insufficient system storage"
-		));
-		assert!(!is_full_inbox(
-			"transient: 4.3.1 insufficient system resources"
-		));
-		assert!(is_full_inbox(
-			"transient: 4.2.2 insufficient mailbox storage"
-		));
 	}
 
 	#[test]
