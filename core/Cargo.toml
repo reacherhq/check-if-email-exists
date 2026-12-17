@@ -46,4 +46,5 @@ serde = { version = "1.0.214", features = ["derive"] }
 serde_json = "1.0.133"
 thiserror = "2.0"
 tokio = { version = "1.40.0", features = ["rt-multi-thread", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1.40"
