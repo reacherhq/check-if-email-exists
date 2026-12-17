@@ -43,9 +43,9 @@ pub fn is_mail_system_error(e: &AsyncSmtpError) -> bool {
 	// reply text. Subject 3 is "Mail System Status".
 	let first_word = r.first_word().unwrap_or_default();
 	let status: Vec<&str> = first_word.split('.').collect();
-	if let [class @ ("4" | "5"), subject, detail] = status[..] {
+	if let ["4" | "5", subject, detail] = status[..] {
 		if subject.parse::<u16>().is_ok() && detail.parse::<u16>().is_ok() {
-			return class.len() == 1 && subject == "3";
+			return subject == "3";
 		}
 	}
 

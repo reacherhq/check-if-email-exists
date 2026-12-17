@@ -554,9 +554,9 @@ mod tests {
 			let (mut socket, _) = listener.accept().await.unwrap();
 			let mut buf = [0; 512];
 			socket.write_all(b"220 ready\r\n").await.unwrap();
-			socket.read(&mut buf).await.unwrap();
+			assert!(socket.read(&mut buf).await.unwrap() > 0);
 			socket.write_all(b"250 localhost\r\n").await.unwrap();
-			socket.read(&mut buf).await.unwrap();
+			assert!(socket.read(&mut buf).await.unwrap() > 0);
 			socket.write_all(reply.as_bytes()).await.unwrap();
 			socket
 		});
