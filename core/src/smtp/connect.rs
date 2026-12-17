@@ -258,7 +258,9 @@ async fn check_email_deliverability<S: AsyncBufRead + AsyncWrite + Unpin + Send>
 			}
 
 			// Check if the email account has a full inbox.
-			if parser::is_full_inbox(&err_string) {
+			// Mail system errors (452 / X.3.x) use similar wording, but say
+			// nothing about the mailbox.
+			if !parser::is_mail_system_error(&err) && parser::is_full_inbox(&err_string) {
 				return Ok(Deliverability {
 					has_full_inbox: true,
 					is_deliverable: false,
@@ -547,6 +549,74 @@ mod tests {
 	use super::*;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use tokio::net::TcpListener;
+
+	/// Runs `check_email_deliverability` against a fake server that answers
+	/// `RCPT TO` with `reply`.
+	async fn deliverability_for_reply(reply: &'static str) -> Result<Deliverability, SmtpError> {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut buf = [0; 512];
+			socket.write_all(b"220 ready\r\n").await.unwrap();
+			assert!(socket.read(&mut buf).await.unwrap() > 0);
+			socket.write_all(b"250 localhost\r\n").await.unwrap();
+			assert!(socket.read(&mut buf).await.unwrap() > 0);
+			socket.write_all(reply.as_bytes()).await.unwrap();
+			socket
+		});
+
+		let stream = BufStream::new(TcpStream::connect(addr).await.unwrap());
+		let mut transport = SmtpTransport::new(SmtpClient::new(), stream).await.unwrap();
+		let to_email = EmailAddress::from_str("foo@bar.baz").unwrap();
+		let res = check_email_deliverability(&mut transport, &to_email).await;
+		drop(server.await.unwrap());
+		res
+	}
+
+	#[tokio::test]
+	async fn mail_system_errors_are_not_a_full_inbox() {
+		for reply in [
+			"452 4.3.1 Requested action not taken: insufficient system storage\r\n",
+			"452 Requested action not taken: insufficient system storage\r\n",
+			"452 4.3.1 Insufficient system resources\r\n",
+			"452 4.3.1 Insufficient disk space\r\n",
+			"552 5.3.1 Mail system storage quota exceeded\r\n",
+		] {
+			let res = deliverability_for_reply(reply).await;
+			assert!(
+				matches!(res, Err(SmtpError::AsyncSmtpError(_))),
+				"{}: {:?}",
+				reply,
+				res
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn mailbox_replies_are_a_full_inbox() {
+		for reply in [
+			"452 4.2.2 Insufficient mailbox storage\r\n",
+			"452 Mailbox over quota\r\n",
+			"552 5.2.2 Mailbox full: insufficient system storage\r\n",
+			"452-4.2.2 User is over quota\r\n452 4.2.2 insufficient system storage\r\n",
+			"452-User is over quota\r\n452 insufficient system storage\r\n",
+		] {
+			let res = deliverability_for_reply(reply).await;
+			assert!(
+				matches!(
+					res,
+					Ok(Deliverability {
+						has_full_inbox: true,
+						..
+					})
+				),
+				"{}: {:?}",
+				reply,
+				res
+			);
+		}
+	}
 
 	/// Returns an address on which nothing is listening.
 	async fn closed_addr() -> SocketAddr {

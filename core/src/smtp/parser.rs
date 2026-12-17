@@ -29,6 +29,35 @@ pub fn is_service_closing(e: &AsyncSmtpError) -> bool {
 	matches!(e, AsyncSmtpError::Transient(r) if r.has_code(421))
 }
 
+/// is_mail_system_error checks for replies about the state of the receiving
+/// mail system (e.g. `452 4.3.1 Insufficient system storage`), as opposed to
+/// the state of the mailbox. They often contain the same words as a full inbox
+/// reply, so they must be checked before `is_full_inbox`.
+pub fn is_mail_system_error(e: &AsyncSmtpError) -> bool {
+	let r = match e {
+		AsyncSmtpError::Transient(r) | AsyncSmtpError::Permanent(r) => r,
+		_ => return false,
+	};
+
+	// The enhanced status code (RFC 3463), if any, is the first word of the
+	// reply text. Subject 3 is "Mail System Status".
+	let first_word = r.first_word().unwrap_or_default();
+	let status: Vec<&str> = first_word.split('.').collect();
+	if let ["4" | "5", subject, detail] = status[..] {
+		if subject.parse::<u16>().is_ok() && detail.parse::<u16>().is_ok() {
+			return subject == "3";
+		}
+	}
+
+	// Without an enhanced status code, 452 is "insufficient system storage",
+	// but some servers also use it for a full mailbox.
+	let text = r.message.join("; ").to_lowercase();
+	r.has_code(452)
+		&& text.contains("insufficient system")
+		&& !text.contains("quota")
+		&& !text.contains("mailbox full")
+}
+
 /// is_invalid checks for SMTP responses meaning that the email is invalid,
 /// i.e. that the mailbox doesn't exist.
 pub fn is_invalid(e: &str, email: &EmailAddress) -> bool {
