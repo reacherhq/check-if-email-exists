@@ -319,9 +319,15 @@ async fn smtp_is_catch_all<S: AsyncBufRead + AsyncWrite + Unpin + Send>(
 		.collect();
 	let random_email = EmailAddress::new(format!("{random_email}@{domain}"))?;
 
-	check_email_deliverability(smtp_transport, &random_email)
+	match smtp_transport
+		.get_mut()
+		.command(RcptCommand::new(random_email.clone().into_inner(), vec![]))
 		.await
-		.map(|result| result.is_deliverable)
+	{
+		Ok(_) => Ok(true),
+		Err(err) if parser::is_invalid_probe_recipient(&err, &random_email) => Ok(false),
+		Err(err) => Err(err.into()),
+	}
 }
 
 /// Creates an SMTP future for email verification.
@@ -335,29 +341,9 @@ async fn create_smtp_future(
 	// Ok(SmtpDetails { can_connect_smtp: false, ... }).
 	let mut smtp_transport = connect_to_smtp_host(to_email, mx_host, verif_method).await?;
 
-	let is_catch_all = match smtp_is_catch_all(&mut smtp_transport, domain, mx_host, to_email).await
-	{
-		Ok(is_catch_all) => is_catch_all,
-		// The server closed the session on the catch-all probe. Sending the
-		// real RCPT TO on it would only fail with `io: incomplete` and hide
-		// this reply, so return it now. Any retry happens on a new session.
-		//
-		// Don't send QUIT: the session is already closed, and waiting for a
-		// reply that may never come would replace this error with a timeout,
-		// or hang if no timeout is set. Dropping the transport closes it.
-		Err(SmtpError::AsyncSmtpError(err)) if parser::is_service_closing(&err) => {
-			return Err(SmtpError::AsyncSmtpError(err));
-		}
-		Err(err) => {
-			tracing::debug!(
-				target: LOG_TARGET,
-				email=to_email.to_string(),
-				error=?err,
-				"Catch-all check failed, assuming not catch-all"
-			);
-			false
-		}
-	};
+	// Propagate inconclusive probes so the caller can retry on a fresh
+	// session or report unknown. Waiting for QUIT after a 421 can hang.
+	let is_catch_all = smtp_is_catch_all(&mut smtp_transport, domain, mx_host, to_email).await?;
 	let deliverability = if is_catch_all {
 		Deliverability {
 			has_full_inbox: false,
@@ -545,6 +531,7 @@ fn has_smtp_reply(err: &SmtpError) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{calculate_reachable, Reachable};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use tokio::net::TcpListener;
 
@@ -709,6 +696,81 @@ mod tests {
 				assert!(parser::is_service_closing(&err), "{}: {:?}", context, err)
 			}
 			other => panic!("{}: expected 421 error, got {:?}", context, other),
+		}
+	}
+
+	async fn check_mock_recipient(port: u16, attempts: usize) -> Result<SmtpDetails, SmtpError> {
+		let to_email = EmailAddress::from_str("real@example.org").unwrap();
+		check_smtp_with_retry(
+			&to_email,
+			"127.0.0.1",
+			"example.org",
+			&mock_verif_method(port, attempts),
+			attempts,
+		)
+		.await
+	}
+
+	#[tokio::test]
+	async fn inconclusive_catch_all_probe_cannot_make_an_address_safe() {
+		// The server would accept the real recipient, but we never learned
+		// whether it accepts every address at this domain.
+		for reply in [
+			"451 4.7.1 Greylisted",
+			"450 4.7.1 Recipient address rejected: try again later",
+			"550 5.7.1 Recipient address rejected: policy restriction",
+			"554 Transaction failed",
+		] {
+			let (port, server) = mock_smtp_server(vec![smtp_session(vec![reply, "250 OK"])]).await;
+			let res = check_mock_recipient(port, 1).await;
+
+			assert_eq!(
+				calculate_reachable(&Default::default(), &res),
+				Reachable::Unknown,
+				"{reply}: {res:?}"
+			);
+			assert!(has_smtp_reply(&res.unwrap_err()));
+			let received = server.await.unwrap().remove(0);
+			assert_eq!(count_rcpt(&received), 1, "{reply}: {received:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn greylisted_catch_all_probe_is_retried_on_a_new_session() {
+		let (port, server) = mock_smtp_server(vec![
+			smtp_session(vec!["451 4.7.1 Greylisted", "250 OK"]),
+			smtp_session(vec!["550 5.1.1 User unknown", "250 OK"]),
+		])
+		.await;
+		let res = check_mock_recipient(port, 2).await;
+
+		assert_eq!(
+			calculate_reachable(&Default::default(), &res),
+			Reachable::Safe
+		);
+		let received = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+			.await
+			.expect("expected a second SMTP session")
+			.unwrap();
+		assert_eq!(count_rcpt(&received[0]), 1);
+		assert_eq!(count_rcpt(&received[1]), 2);
+		assert!(received[1].iter().any(|l| l.contains("real@example.org")));
+	}
+
+	#[tokio::test]
+	async fn conclusive_catch_all_probe_preserves_recipient_verdicts() {
+		let unknown_user = "550 5.1.1 User unknown";
+		for (replies, expected) in [
+			(vec!["250 OK"], Reachable::Risky),
+			(vec![unknown_user, "250 OK"], Reachable::Safe),
+			(vec![unknown_user, unknown_user], Reachable::Invalid),
+		] {
+			let expected_commands = replies.len();
+			let (port, server) = mock_smtp_server(vec![smtp_session(replies)]).await;
+			let res = check_mock_recipient(port, 1).await;
+
+			assert_eq!(calculate_reachable(&Default::default(), &res), expected);
+			assert_eq!(count_rcpt(&server.await.unwrap()[0]), expected_commands);
 		}
 	}
 
