@@ -29,6 +29,22 @@ pub fn is_service_closing(e: &AsyncSmtpError) -> bool {
 	matches!(e, AsyncSmtpError::Transient(r) if r.has_code(421))
 }
 
+/// Only a permanent rejection of the random recipient rules out a catch-all.
+/// A deferral or a 5.7.x policy reply can also say "address rejected".
+pub fn is_invalid_probe_recipient(e: &AsyncSmtpError, email: &EmailAddress) -> bool {
+	let AsyncSmtpError::Permanent(reply) = e else {
+		return false;
+	};
+	if reply
+		.first_word()
+		.is_some_and(|code| code.starts_with("5.7."))
+	{
+		return false;
+	}
+	let message = e.to_string().to_lowercase();
+	!is_greylisted(&message) && is_invalid(&message, email)
+}
+
 /// is_invalid checks for SMTP responses meaning that the email is invalid,
 /// i.e. that the mailbox doesn't exist.
 pub fn is_invalid(e: &str, email: &EmailAddress) -> bool {
