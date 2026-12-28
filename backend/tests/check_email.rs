@@ -16,6 +16,18 @@ mod tests {
 		Arc::new(config)
 	}
 
+	#[test]
+	fn test_input_has_configured_webdriver_addr() {
+		let mut config = BackendConfig::empty();
+		config.webdriver_addr = "http://chromedriver:4444".to_string();
+		let req =
+			serde_json::from_str::<CheckEmailRequest>(r#"{"to_email": "foo@bar.baz"}"#).unwrap();
+
+		let input = req.to_check_email_input(Arc::new(config));
+
+		assert_eq!(input.webdriver_addr, "http://chromedriver:4444");
+	}
+
 	#[tokio::test]
 	async fn test_input_foo_bar() {
 		let resp = request()

@@ -88,6 +88,7 @@ impl CheckEmailRequest {
 			verif_method,
 			sentry_dsn: config.sentry_dsn.clone(),
 			backend_name: config.backend_name.clone(),
+			webdriver_addr: config.webdriver_addr.clone(),
 			webdriver_config: config.webdriver.clone(),
 			..Default::default()
 		}
