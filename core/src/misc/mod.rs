@@ -86,7 +86,10 @@ mod tests {
 	use std::str::FromStr;
 
 	use super::*;
-	use crate::{syntax::SyntaxDetails, EmailAddress};
+	use crate::{
+		syntax::{check_syntax, SyntaxDetails},
+		EmailAddress,
+	};
 
 	#[tokio::test]
 	async fn test_check_misc() {
@@ -104,5 +107,15 @@ mod tests {
 		assert!(!misc_details.is_disposable); // gmail.com is not in mailchecker
 		assert!(misc_details.is_role_account); // test is in roles.txt
 		assert!(misc_details.is_b2c); // gmail.com is in b2c.txt
+	}
+
+	#[tokio::test]
+	async fn should_flag_disposable_email() {
+		// Go through `check_syntax`, as `check_email` does.
+		let disposable = check_syntax("foo@guerrillamailblock.com");
+		assert!(check_misc(&disposable, false, None).await.is_disposable);
+
+		let not_disposable = check_syntax("foo@gmail.com");
+		assert!(!check_misc(&not_disposable, false, None).await.is_disposable);
 	}
 }
