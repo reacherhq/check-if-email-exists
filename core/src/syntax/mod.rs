@@ -44,7 +44,9 @@ impl Default for SyntaxDetails {
 pub fn check_syntax(email_address: &str) -> SyntaxDetails {
 	let email_address = match EmailAddress::from_str(email_address) {
 		Ok(m) => {
-			if mailchecker::is_valid(email_address) {
+			// Don't use `mailchecker::is_valid` here: it also rejects disposable
+			// domains, which have a valid syntax and are reported by `check_misc`.
+			if fast_chemail::is_valid_email(email_address) {
 				m
 			} else {
 				return SyntaxDetails {
@@ -165,6 +167,15 @@ mod tests {
 				suggestion: None,
 			}
 		);
+	}
+
+	#[test]
+	fn should_return_valid_for_disposable_email() {
+		let syntax = check_syntax("foo@guerrillamailblock.com");
+
+		assert!(syntax.is_valid_syntax);
+		assert_eq!(syntax.username, "foo");
+		assert_eq!(syntax.domain, "guerrillamailblock.com");
 	}
 
 	#[test]

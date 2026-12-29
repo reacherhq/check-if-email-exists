@@ -587,6 +587,7 @@ dependencies = [
  "derive_builder",
  "fantoccini",
  "fast-socks5",
+ "fast_chemail",
  "futures",
  "hickory-proto",
  "hickory-resolver",
