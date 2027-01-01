@@ -4,4 +4,5 @@
 # https://docs.docker.com/config/containers/multi-service_container/
 
 chromedriver &
-./reacher_backend
+# Use exec so that the backend receives the SIGTERM sent by `docker stop`.
+exec ./reacher_backend

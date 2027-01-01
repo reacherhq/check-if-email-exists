@@ -8,6 +8,8 @@ use futures::stream::StreamExt;
 use lapin::{options::*, types::FieldTable, Channel, Connection, ConnectionProperties};
 use sentry_anyhow::capture_anyhow;
 use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace};
 
 /// Our RabbitMQ only has one queue: "check_email".
@@ -69,18 +71,30 @@ pub async fn setup_rabbit_mq(
 }
 
 /// Start the worker to consume messages from the queue.
-pub async fn run_worker(config: Arc<BackendConfig>) -> Result<(), anyhow::Error> {
-	consume_check_email(config).await
+///
+/// When `shutdown` receives a message or its sender is dropped, the worker stops
+/// consuming messages. The returned handle then completes as soon as the tasks
+/// that were already started are done.
+pub async fn run_worker(
+	config: Arc<BackendConfig>,
+	shutdown: oneshot::Receiver<()>,
+) -> Result<JoinHandle<Result<(), anyhow::Error>>, anyhow::Error> {
+	consume_check_email(config, shutdown).await
 }
 
 /// Consume "check_email" queue.
-async fn consume_check_email(config: Arc<BackendConfig>) -> Result<(), anyhow::Error> {
+async fn consume_check_email(
+	config: Arc<BackendConfig>,
+	mut shutdown: oneshot::Receiver<()>,
+) -> Result<JoinHandle<Result<(), anyhow::Error>>, anyhow::Error> {
 	let config_clone = Arc::clone(&config);
 	let worker_config = config_clone.must_worker_config()?;
 	let channel = worker_config.channel;
 	let throttle = config.get_throttle_manager();
 
-	tokio::spawn(async move {
+	let handle = tokio::spawn(async move {
+		// Each task owns a sender, so all tasks are done once the channel is closed.
+		let (running_task, mut running_tasks) = mpsc::channel::<()>(1);
 		let mut consumer = channel
 			.basic_consume(
 				CHECK_EMAIL_QUEUE,
@@ -91,8 +105,14 @@ async fn consume_check_email(config: Arc<BackendConfig>) -> Result<(), anyhow::E
 			.await?;
 
 		// Loop over the incoming messages
-		while let Some(delivery) = consumer.next().await {
-			let delivery = delivery?;
+		loop {
+			let delivery = tokio::select! {
+				_ = &mut shutdown => break,
+				delivery = consumer.next() => match delivery {
+					Some(delivery) => delivery?,
+					None => break,
+				},
+			};
 			let payload = serde_json::from_slice::<CheckEmailTask>(&delivery.data)?;
 			debug!(target: LOG_TARGET, email=?payload.input.to_email, "Consuming message");
 
@@ -139,7 +159,9 @@ async fn consume_check_email(config: Arc<BackendConfig>) -> Result<(), anyhow::E
 				job_id=?payload.job_id,
 				"Starting task"
 			);
+			let running_task = running_task.clone();
 			tokio::spawn(async move {
+				let _running_task = running_task;
 				if let Err(e) =
 					do_check_email_work(&payload, delivery, channel_clone2, config_clone2).await
 				{
@@ -157,8 +179,18 @@ async fn consume_check_email(config: Arc<BackendConfig>) -> Result<(), anyhow::E
 			throttle.increment_counters().await;
 		}
 
-		Ok::<(), anyhow::Error>(())
+		// Messages that were delivered but not started yet are not acknowledged,
+		// so RabbitMQ will requeue them once the connection is closed.
+		channel
+			.basic_cancel(consumer.tag().as_str(), BasicCancelOptions::default())
+			.await?;
+
+		info!(target: LOG_TARGET, "Worker stopped consuming messages, waiting for running tasks");
+		drop(running_task);
+		running_tasks.recv().await;
+
+		Ok(())
 	});
 
-	Ok(())
+	Ok(handle)
 }
