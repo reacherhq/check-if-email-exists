@@ -9,6 +9,7 @@ use error::handle_rejection;
 pub use error::ReacherResponseError;
 use sqlxmq::JobRunnerHandle;
 use std::env;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::info;
@@ -45,8 +46,12 @@ pub fn create_routes(
 /// encountered an error, as well as an optional `JobRunnerHandle` if the bulk
 /// job listener is enabled. The handle can be used to stop the listener or to
 /// keep it alive.
+///
+/// Once the `shutdown` future completes, the server stops accepting new
+/// connections, and this function returns after the pending requests are done.
 pub async fn run_warp_server(
 	config: Arc<BackendConfig>,
+	shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Option<JobRunnerHandle>, anyhow::Error> {
 	let host = config
 		.http_host
@@ -77,7 +82,9 @@ pub async fn run_warp_server(
 	};
 
 	info!(target: LOG_TARGET, host=?host,port=?port, "Server is listening");
-	warp::serve(routes).run((host, port)).await;
+	let (_, server) =
+		warp::serve(routes).try_bind_with_graceful_shutdown((host, port), shutdown)?;
+	server.await;
 
 	// Returning runner, because dropping it would stop the listener.
 	Ok(runner)
